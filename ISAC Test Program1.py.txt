@@ -1,0 +1,323 @@
+from ultralytics import YOLO
+import cv2
+import math
+import time
+
+# =====================================================
+# SETTINGS
+# =====================================================
+
+CAMERA_INDEX = 0
+
+MODEL_NAME = "yolov8n-pose.pt"
+
+MIN_CONFIDENCE = 0.4
+
+MIN_EYE_DISTANCE = 15
+
+DEAD_ZONE_PIXELS = 40
+
+SWITCH_THRESHOLD = 1.25
+
+TRACK_DISTANCE = 150
+
+TARGET_LOSS_TIMEOUT = 1.0
+
+SMOOTHING_ALPHA = 0.15
+
+# =====================================================
+# LOAD MODEL
+# =====================================================
+
+model = YOLO(MODEL_NAME)
+
+# =====================================================
+# CAMERA
+# =====================================================
+
+cap = cv2.VideoCapture(CAMERA_INDEX)
+
+if not cap.isOpened():
+    raise Exception("Could not open camera")
+
+# =====================================================
+# TRACKING STATE
+# =====================================================
+
+tracked_nose = None
+tracked_eye_distance = 0
+
+last_target_time = 0
+
+smooth_x = None
+smooth_y = None
+
+# =====================================================
+# MAIN LOOP
+# =====================================================
+
+while True:
+
+    ret, frame = cap.read()
+
+    if not ret:
+        continue
+
+    frame_height, frame_width = frame.shape[:2]
+
+    centre_x = frame_width / 2
+    centre_y = frame_height / 2
+
+    results = model(frame, verbose=False)
+
+    candidates = []
+
+    # =================================================
+    # FIND CANDIDATES
+    # =================================================
+
+    if len(results) > 0:
+
+        result = results[0]
+
+        if result.keypoints is not None:
+
+            keypoints = result.keypoints.xy.cpu().numpy()
+            confidences = result.keypoints.conf.cpu().numpy()
+
+            for person_idx in range(len(keypoints)):
+
+                pts = keypoints[person_idx]
+                conf = confidences[person_idx]
+
+                NOSE = 0
+                LEFT_EYE = 1
+                RIGHT_EYE = 2
+
+                if (
+                    conf[NOSE] > MIN_CONFIDENCE and
+                    conf[LEFT_EYE] > MIN_CONFIDENCE and
+                    conf[RIGHT_EYE] > MIN_CONFIDENCE
+                ):
+
+                    nose_x, nose_y = pts[NOSE]
+
+                    left_x, left_y = pts[LEFT_EYE]
+                    right_x, right_y = pts[RIGHT_EYE]
+
+                    eye_distance = math.sqrt(
+                        (right_x - left_x) ** 2 +
+                        (right_y - left_y) ** 2
+                    )
+
+                    if eye_distance < MIN_EYE_DISTANCE:
+                        continue
+
+                    candidates.append({
+                        "nose_x": nose_x,
+                        "nose_y": nose_y,
+                        "eye_distance": eye_distance
+                    })
+
+    # =================================================
+    # TARGET SELECTION
+    # =================================================
+
+    selected_target = None
+
+    if len(candidates) > 0:
+
+        if tracked_nose is None:
+
+            selected_target = max(
+                candidates,
+                key=lambda c: c["eye_distance"]
+            )
+
+        else:
+
+            closest_candidate = None
+            closest_distance = 999999
+
+            for candidate in candidates:
+
+                dx = candidate["nose_x"] - tracked_nose[0]
+                dy = candidate["nose_y"] - tracked_nose[1]
+
+                distance = math.sqrt(dx*dx + dy*dy)
+
+                if distance < closest_distance:
+                    closest_distance = distance
+                    closest_candidate = candidate
+
+            if closest_distance > TRACK_DISTANCE:
+
+                closest_candidate = max(
+                    candidates,
+                    key=lambda c: c["eye_distance"]
+                )
+
+            largest_candidate = max(
+                candidates,
+                key=lambda c: c["eye_distance"]
+            )
+
+            if (
+                largest_candidate["eye_distance"] >
+                closest_candidate["eye_distance"] *
+                SWITCH_THRESHOLD
+            ):
+                selected_target = largest_candidate
+            else:
+                selected_target = closest_candidate
+
+    # =================================================
+    # TRACKING
+    # =================================================
+
+    current_time = time.time()
+
+    if selected_target is not None:
+
+        last_target_time = current_time
+
+        tracked_nose = (
+            selected_target["nose_x"],
+            selected_target["nose_y"]
+        )
+
+        tracked_eye_distance = (
+            selected_target["eye_distance"]
+        )
+
+        nose_x = tracked_nose[0]
+        nose_y = tracked_nose[1]
+
+        # =============================================
+        # DEAD ZONE
+        # =============================================
+
+        if abs(nose_x - centre_x) < DEAD_ZONE_PIXELS:
+            nose_x = centre_x
+
+        if abs(nose_y - centre_y) < DEAD_ZONE_PIXELS:
+            nose_y = centre_y
+
+        # =============================================
+        # SMOOTHING
+        # =============================================
+
+        if smooth_x is None:
+
+            smooth_x = nose_x
+            smooth_y = nose_y
+
+        else:
+
+            smooth_x = (
+                SMOOTHING_ALPHA * nose_x +
+                (1 - SMOOTHING_ALPHA) * smooth_x
+            )
+
+            smooth_y = (
+                SMOOTHING_ALPHA * nose_y +
+                (1 - SMOOTHING_ALPHA) * smooth_y
+            )
+
+        # =============================================
+        # CONVERT TO 0-255
+        # =============================================
+
+        x_out = int((smooth_x / frame_width) * 255)
+        y_out = int((smooth_y / frame_height) * 255)
+
+        x_out = max(0, min(255, x_out))
+        y_out = max(0, min(255, y_out))
+
+        # =============================================
+        # CONSOLE OUTPUT
+        # =============================================
+
+        print(
+            f"TRACKING  X={x_out:3d}  "
+            f"Y={y_out:3d}  "
+            f"EyeDist={int(tracked_eye_distance)}"
+        )
+
+        # =============================================
+        # DISPLAY
+        # =============================================
+
+        cv2.circle(
+            frame,
+            (int(tracked_nose[0]), int(tracked_nose[1])),
+            12,
+            (0,255,0),
+            3
+        )
+
+        cv2.putText(
+            frame,
+            f"{x_out}:{y_out}",
+            (20,40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1,
+            (0,255,0),
+            2
+        )
+
+    else:
+
+        # =============================================
+        # LOSS HANDLING
+        # =============================================
+
+        if (
+            current_time - last_target_time >
+            TARGET_LOSS_TIMEOUT
+        ):
+
+            tracked_nose = None
+            tracked_eye_distance = 0
+
+            print("NO PERSON")
+
+            cv2.putText(
+                frame,
+                "NO PERSON",
+                (20,40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1,
+                (0,0,255),
+                2
+            )
+
+    # =================================================
+    # DEAD ZONE DISPLAY
+    # =================================================
+
+    cv2.rectangle(
+        frame,
+        (
+            int(centre_x - DEAD_ZONE_PIXELS),
+            int(centre_y - DEAD_ZONE_PIXELS)
+        ),
+        (
+            int(centre_x + DEAD_ZONE_PIXELS),
+            int(centre_y + DEAD_ZONE_PIXELS)
+        ),
+        (255,255,0),
+        2
+    )
+
+    cv2.imshow("YOLO Pose Tracking", frame)
+
+    if cv2.waitKey(1) == 27:
+        break
+
+# =====================================================
+# CLEANUP
+# =====================================================
+
+cap.release()
+cv2.destroyAllWindows()
